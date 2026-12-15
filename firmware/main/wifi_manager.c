@@ -158,7 +158,7 @@ void wifi_manager_init(void) {
             .sta = {
                 .ssid               = WIFI_SSID,
                 .password           = WIFI_PASSWORD,
-                .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+                .threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK,
                 .pmf_cfg            = {.capable = true, .required = false},
             },
         };

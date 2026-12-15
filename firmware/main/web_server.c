@@ -45,7 +45,27 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
         len--;
     }
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, html, (ssize_t)len);
+    ESP_LOGI(TAG, "Serving GET / (%u bytes)", (unsigned)len);
+
+    const size_t chunk_size = 4096;
+    size_t offset = 0;
+    while (offset < len) {
+        size_t to_send = len - offset;
+        if (to_send > chunk_size) {
+            to_send = chunk_size;
+        }
+        esp_err_t err = httpd_resp_send_chunk(req, html + offset, (ssize_t)to_send);
+        if (err != ESP_OK) {
+            return err;
+        }
+        offset += to_send;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t favicon_get_handler(httpd_req_t *req) {
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
 }
 
 static esp_err_t api_options_handler(httpd_req_t *req) {
@@ -180,6 +200,7 @@ esp_err_t web_server_start(void) {
     atomic_store(&s_ws_work_pending, false);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 8192;
     config.max_uri_handlers = 8;
     config.lru_purge_enable = true;
 
@@ -193,6 +214,11 @@ esp_err_t web_server_start(void) {
         .uri     = "/",
         .method  = HTTP_GET,
         .handler = root_get_handler,
+    };
+    const httpd_uri_t uri_favicon = {
+        .uri     = "/favicon.ico",
+        .method  = HTTP_GET,
+        .handler = favicon_get_handler,
     };
     const httpd_uri_t uri_status = {
         .uri     = "/api/status",
@@ -222,6 +248,7 @@ esp_err_t web_server_start(void) {
     };
 
     httpd_register_uri_handler(s_server, &uri_root);
+    httpd_register_uri_handler(s_server, &uri_favicon);
     httpd_register_uri_handler(s_server, &uri_status);
     httpd_register_uri_handler(s_server, &uri_status_opt);
     httpd_register_uri_handler(s_server, &uri_config);
