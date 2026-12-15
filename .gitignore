@@ -1,0 +1,30 @@
+# ESP-IDF build artifacts and local configuration
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock
+
+# Python / ESP-IDF tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Node / Web tooling (if used locally)
+node_modules/
+.npm/
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

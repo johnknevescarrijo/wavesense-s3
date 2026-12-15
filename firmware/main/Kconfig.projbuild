@@ -1,0 +1,35 @@
+menu "WaveSense S3 Configuration"
+
+    config WAVESENSE_WIFI_SSID
+        string "Wi-Fi STA SSID"
+        default "YOUR_WIFI_SSID"
+        help
+            SSID of the Wi-Fi access point to connect to in Station mode.
+            Leave as "YOUR_WIFI_SSID" or empty to start in SoftAP fallback mode.
+
+    config WAVESENSE_WIFI_PASSWORD
+        string "Wi-Fi STA Password"
+        default "YOUR_WIFI_PASSWORD"
+        help
+            Password for the Wi-Fi access point in Station mode.
+
+    config WAVESENSE_SOFTAP_SSID
+        string "SoftAP Fallback SSID"
+        default "WaveSense-S3"
+        help
+            SSID used when Station mode is unconfigured or fails to connect.
+
+    config WAVESENSE_SOFTAP_PASSWORD
+        string "SoftAP Fallback Password"
+        default ""
+        help
+            Password for the SoftAP fallback network (empty for open AP, or >= 8 chars for WPA2).
+
+    config WAVESENSE_CSI_PING_INTERVAL_MS
+        int "Gateway Ping Interval (ms)"
+        range 10 1000
+        default 25
+        help
+            Interval between ICMP pings to the gateway to sustain CSI packet flow.
+
+endmenu

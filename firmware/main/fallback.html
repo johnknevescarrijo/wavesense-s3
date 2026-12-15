@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WaveSense S3</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 2rem; }
+    .card { background: #1e293b; border-radius: 12px; padding: 1.5rem; max-width: 520px; }
+    pre { background: #020617; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>WaveSense S3</h1>
+    <p>Firmware fallback page. Web dashboard not yet embedded.</p>
+    <pre id="out">Connecting...</pre>
+  </div>
+  <script>
+    const out = document.getElementById('out');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onmessage = (e) => { out.textContent = JSON.stringify(JSON.parse(e.data), null, 2); };
+    ws.onerror = () => { out.textContent = 'WebSocket error'; };
+  </script>
+</body>
+</html>
