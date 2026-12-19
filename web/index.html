@@ -346,8 +346,8 @@
     overflow: hidden;
   }
 
-  .radar-wrap { height: 300px; }
-  .timeline-wrap { height: 300px; }
+  .radar-wrap { height: 320px; }
+  .timeline-wrap { height: 320px; }
   .spectrum-wrap { height: 230px; }
 
   canvas {
@@ -462,7 +462,7 @@
   @media (max-width: 640px) {
     .app { padding: 10px 12px 20px; }
     .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .radar-wrap, .timeline-wrap { height: 250px; }
+    .radar-wrap, .timeline-wrap { height: 260px; }
     .host-group input { width: 115px; }
   }
 </style>
@@ -537,11 +537,11 @@
     <div class="panel">
       <div class="panel-head">
         <span class="panel-title">Wi-Fi Motion Radar</span>
-        <span class="panel-meta" id="radarMeta">32 subcarriers · 10 Hz</span>
+        <span class="panel-meta" id="radarMeta">32 subcarriers · CSI est. range</span>
       </div>
       <div class="canvas-wrap radar-wrap">
         <canvas id="radarCanvas"></canvas>
-        <div class="radar-overlay" id="radarOverlay">STATE: IDLE · ENERGY: 0.00</div>
+        <div class="radar-overlay" id="radarOverlay">SCANNING · NO TARGET</div>
       </div>
     </div>
 
@@ -666,11 +666,127 @@
       subcarriers: new Array(SUBCARRIER_COUNT).fill(10)
     },
     smoothSubcarriers: new Array(SUBCARRIER_COUNT).fill(10),
+    subcarrierBaseline: new Array(SUBCARRIER_COUNT).fill(10),
+    baselineReady: false,
     history: [],
     ripples: [],
+    targetPings: [],
+    target: {
+      active: false,
+      alpha: 0,
+      r: 0.56,
+      targetR: 0.56,
+      angle: -0.78,
+      targetAngle: -0.78,
+      distM: 2.4,
+      conf: 0,
+      lastState: 'IDLE',
+      pingIntensity: 0,
+      lockAngle: 0,
+      trail: [],
+      trailTimer: 0,
+      lastSeenMs: 0,
+      hasPosition: false
+    },
     sweepAngle: 0,
+    calPulse: 0,
     lastFrameTime: performance.now()
   };
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function normAngle(a) {
+    const tau = Math.PI * 2;
+    return ((a % tau) + tau) % tau;
+  }
+
+  function shortestAngleDelta(from, to) {
+    const tau = Math.PI * 2;
+    let d = (to - from) % tau;
+    if (d > Math.PI) d -= tau;
+    if (d < -Math.PI) d += tau;
+    return d;
+  }
+
+  function angleCrossed(prev, next, target) {
+    const p = normAngle(prev);
+    const n = normAngle(next);
+    const t = normAngle(target);
+    if (p <= n) return t >= p && t <= n;
+    return t >= p || t <= n;
+  }
+
+  function rNormToMeters(rNorm) {
+    return clamp(rNorm, 0, 1) * 4.0;
+  }
+
+  function updateTargetFromTelemetry(pkt) {
+    const sc = pkt.subcarriers;
+    const state = pkt.state;
+
+    if (!app.baselineReady) {
+      for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+        app.subcarrierBaseline[i] = sc[i];
+      }
+      app.baselineReady = true;
+    }
+
+    // Per-subcarrier perturbation vs adaptive baseline
+    let diffSum = 0;
+    let cosSum = 0;
+    let sinSum = 0;
+    for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+      const d = Math.abs(sc[i] - app.subcarrierBaseline[i]);
+      diffSum += d;
+      const theta = (i / SUBCARRIER_COUNT) * Math.PI * 2 - Math.PI / 2;
+      cosSum += d * Math.cos(theta);
+      sinSum += d * Math.sin(theta);
+    }
+
+    // Adapt baseline slowly during CALIBRATING / IDLE so target signature stays crisp
+    const baseRate = state === 'CALIBRATING' ? 0.08 : state === 'IDLE' ? 0.025 : 0.002;
+    for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+      app.subcarrierBaseline[i] += (sc[i] - app.subcarrierBaseline[i]) * baseRate;
+    }
+
+    const active = state === 'PRESENCE' || state === 'MOTION';
+    const tgt = app.target;
+    tgt.active = active;
+
+    if (active) {
+      const excessDenom = Math.max(0.25, pkt.threshold - pkt.baseline);
+      const excess = Math.max(0, pkt.energy - pkt.baseline) / excessDenom;
+      const closeness = clamp(excess * 0.55 + pkt.confidence * 0.45, 0, 1.35) / 1.35;
+      const estR = clamp(0.88 - closeness * 0.68, 0.20, 0.90);
+
+      tgt.targetR = estR;
+      if (diffSum > 0.4) {
+        const phasorAngle = Math.atan2(sinSum, cosSum);
+        if (!tgt.hasPosition) {
+          tgt.angle = phasorAngle;
+          tgt.r = estR;
+          tgt.hasPosition = true;
+        }
+        tgt.targetAngle = phasorAngle;
+      } else if (!tgt.hasPosition) {
+        tgt.hasPosition = true;
+      }
+
+      tgt.distM = rNormToMeters(tgt.r);
+      tgt.conf = pkt.confidence;
+      tgt.lastState = state;
+      tgt.lastSeenMs = performance.now();
+    } else if (state === 'CALIBRATING') {
+      tgt.lastState = 'CALIBRATING';
+      tgt.alpha = 0;
+      tgt.pingIntensity = 0;
+      tgt.trail.length = 0;
+      tgt.hasPosition = false;
+      app.targetPings.length = 0;
+    }
+  }
 
   function isHostedHttp() {
     return window.location.protocol === 'http:' || window.location.protocol === 'https:';
@@ -791,12 +907,24 @@
 
     const peak = Math.max(...app.latest.subcarriers);
     dom.specMeta.textContent = `peak: ${peak.toFixed(1)}`;
-    dom.radarOverlay.textContent = `STATE: ${state} · ENERGY: ${app.latest.energy.toFixed(2)} · CONF: ${confPct}%`;
+    updateTargetFromTelemetry(app.latest);
+    if (state === 'CALIBRATING') {
+      dom.radarOverlay.textContent = 'CALIBRATING BASELINE...';
+    } else if (state === 'IDLE') {
+      dom.radarOverlay.textContent = 'SCANNING · NO TARGET';
+    } else {
+      dom.radarOverlay.textContent = `TARGET: LOCKED · ~${app.target.distM.toFixed(1)}m · CONF: ${confPct}%`;
+    }
   }
 
   function spawnRipple(strength) {
-    app.ripples.push({ r: 0.04, alpha: 0.9 * strength, strength });
-    if (app.ripples.length > 8) app.ripples.shift();
+    app.ripples.push({ r: 0.04, alpha: 0.45 * strength, strength });
+    if (app.ripples.length > 6) app.ripples.shift();
+  }
+
+  function spawnTargetPing(nr, nAngle, color) {
+    app.targetPings.push({ nr, nAngle, r: 0.025, alpha: 0.95, color });
+    if (app.targetPings.length > 6) app.targetPings.shift();
   }
 
   // Demo Mode Simulation
@@ -837,12 +965,36 @@
       : Math.max(0.08, Math.min(0.99, ratio * 0.72));
 
     const subcarriers = [];
-    const ampScale = state === 'MOTION' ? 8.5 : state === 'PRESENCE' ? 4.0 : 1.2;
-    for (let i = 0; i < SUBCARRIER_COUNT; i++) {
-      const env = 12 + 5 * Math.sin((i / SUBCARRIER_COUNT) * Math.PI);
-      const wave = ampScale * Math.sin(t * 2.5 + i * 0.42);
-      const jitter = (Math.random() - 0.5) * (ampScale * 0.65);
-      subcarriers.push(Number(Math.max(2, env + wave + jitter).toFixed(2)));
+    if (app.simProfile === 'CALIBRATING') {
+      for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+        const env = 12 + 5 * Math.sin((i / SUBCARRIER_COUNT) * Math.PI);
+        const jitter = (Math.random() - 0.5) * 0.8;
+        subcarriers.push(Number(Math.max(2, env + jitter).toFixed(2)));
+      }
+    } else if (state === 'IDLE') {
+      for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+        const env = 12 + 5 * Math.sin((i / SUBCARRIER_COUNT) * Math.PI);
+        const jitter = (Math.random() - 0.5) * 1.1;
+        subcarriers.push(Number(Math.max(2, env + jitter).toFixed(2)));
+      }
+    } else {
+      // Coherent Gaussian perturbation across subcarriers so target blip glides realistically
+      const centerIdx = state === 'MOTION'
+        ? ((t * 2.1) % SUBCARRIER_COUNT)
+        : (10.5 + Math.sin(t * 0.35) * 0.8);
+      const sigma = state === 'MOTION' ? 3.2 : 3.8;
+      const bumpAmp = state === 'MOTION' ? 12.5 : 6.8;
+      const rippleAmp = state === 'MOTION' ? 2.2 : 0.7;
+
+      for (let i = 0; i < SUBCARRIER_COUNT; i++) {
+        const env = 12 + 5 * Math.sin((i / SUBCARRIER_COUNT) * Math.PI);
+        let d = Math.abs(i - centerIdx);
+        if (d > SUBCARRIER_COUNT / 2) d = SUBCARRIER_COUNT - d;
+        const bump = bumpAmp * Math.exp(-(d * d) / (2 * sigma * sigma));
+        const wave = rippleAmp * Math.sin(t * 2.8 + i * 0.5);
+        const jitter = (Math.random() - 0.5) * (state === 'MOTION' ? 1.4 : 0.55);
+        subcarriers.push(Number(Math.max(2, env + bump + wave + jitter).toFixed(2)));
+      }
     }
 
     applyTelemetry({
@@ -1013,19 +1165,33 @@
 
     const cx = w / 2;
     const cy = h / 2;
-    const maxR = Math.min(w, h) * 0.43;
-    const color = STATE_COLORS[app.latest.state] || '#10b981';
+    const maxR = Math.min(w, h) * 0.40;
+    const state = app.latest.state;
+    const color = STATE_COLORS[state] || '#10b981';
 
-    // Grid rings
-    ctx.strokeStyle = 'rgba(44, 67, 102, 0.45)';
+    // Scope phosphor backing
+    const bgGrad = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.04);
+    bgGrad.addColorStop(0, 'rgba(13, 28, 46, 0.85)');
+    bgGrad.addColorStop(0.7, 'rgba(7, 14, 24, 0.92)');
+    bgGrad.addColorStop(1, 'rgba(4, 8, 15, 0.98)');
+    ctx.fillStyle = bgGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, maxR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Faint diagonal crosshairs
+    ctx.strokeStyle = 'rgba(44, 67, 102, 0.25)';
     ctx.lineWidth = 1;
-    for (let i = 1; i <= 4; i++) {
+    for (const deg of [45, 135]) {
+      const a = (deg * Math.PI) / 180;
       ctx.beginPath();
-      ctx.arc(cx, cy, (maxR * i) / 4, 0, Math.PI * 2);
+      ctx.moveTo(cx - Math.cos(a) * maxR, cy - Math.sin(a) * maxR);
+      ctx.lineTo(cx + Math.cos(a) * maxR, cy + Math.sin(a) * maxR);
       ctx.stroke();
     }
 
-    // Crosshairs
+    // Orthogonal crosshairs
+    ctx.strokeStyle = 'rgba(44, 67, 102, 0.48)';
     ctx.beginPath();
     ctx.moveTo(cx - maxR, cy);
     ctx.lineTo(cx + maxR, cy);
@@ -1033,64 +1199,374 @@
     ctx.lineTo(cx, cy + maxR);
     ctx.stroke();
 
-    // Sweep beam
-    const sweepSpeed = app.latest.state === 'MOTION' ? 2.8 : app.latest.state === 'PRESENCE' ? 1.6 : 0.9;
-    app.sweepAngle = (app.sweepAngle + dt * sweepSpeed) % (Math.PI * 2);
+    // 4 concentric range rings + range labels (~1m .. ~4m)
+    ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let i = 1; i <= 4; i++) {
+      const rr = (maxR * i) / 4;
+      ctx.strokeStyle = i === 4 ? 'rgba(62, 95, 140, 0.72)' : 'rgba(44, 67, 102, 0.42)';
+      ctx.lineWidth = i === 4 ? 1.4 : 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.stroke();
 
-    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, maxR);
-    grad.addColorStop(0, color + '44');
-    grad.addColorStop(1, color + '05');
+      ctx.fillStyle = 'rgba(138, 160, 189, 0.55)';
+      ctx.fillText(`~${i}m`, cx + 4, cy - rr + 8);
+    }
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.arc(cx, cy, maxR, app.sweepAngle - 0.55, app.sweepAngle);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.restore();
+    // Outer bezel degree ticks & cardinal degree labels
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let deg = 0; deg < 360; deg += 15) {
+      const a = ((deg - 90) * Math.PI) / 180;
+      const isMajor = deg % 45 === 0;
+      const isCardinal = deg % 90 === 0;
+      const rIn = maxR - (isMajor ? 6 : 3);
+      const rOut = maxR + (isMajor ? 3 : 1);
 
+      ctx.strokeStyle = isCardinal
+        ? 'rgba(138, 160, 189, 0.65)'
+        : isMajor
+          ? 'rgba(88, 109, 138, 0.55)'
+          : 'rgba(44, 67, 102, 0.5)';
+      ctx.lineWidth = isMajor ? 1.3 : 1;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * rIn, cy + Math.sin(a) * rIn);
+      ctx.lineTo(cx + Math.cos(a) * rOut, cy + Math.sin(a) * rOut);
+      ctx.stroke();
+
+      if (isCardinal) {
+        const lx = cx + Math.cos(a) * (maxR + 14);
+        const ly = cy + Math.sin(a) * (maxR + 14);
+        ctx.fillStyle = 'rgba(138, 160, 189, 0.72)';
+        ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText(`${deg}°`, lx, ly);
+      }
+    }
+
+    // Rotating sweep beam with angularly-fading phosphor cone
+    const sweepSpeed = state === 'MOTION' ? 2.6 : state === 'PRESENCE' ? 1.55 : state === 'CALIBRATING' ? 2.1 : 1.05;
+    const prevSweep = app.sweepAngle;
+    const nextSweep = (prevSweep + dt * sweepSpeed) % (Math.PI * 2);
+    app.sweepAngle = nextSweep;
+
+    const tailSpan = 0.68;
+    const slices = 18;
+    for (let s = 0; s < slices; s++) {
+      const f0 = s / slices;
+      const f1 = (s + 1) / slices;
+      const a0 = nextSweep - tailSpan * (1 - f0);
+      const a1 = nextSweep - tailSpan * (1 - f1);
+      ctx.save();
+      ctx.globalAlpha = f1 * f1 * 0.24;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, maxR, a0, a1 + 0.008);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Sweep leading edge line
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + Math.cos(app.sweepAngle) * maxR, cy + Math.sin(app.sweepAngle) * maxR);
+    ctx.lineTo(cx + Math.cos(nextSweep) * maxR, cy + Math.sin(nextSweep) * maxR);
     ctx.stroke();
+    ctx.globalAlpha = 1;
 
-    // Expanding wave ripples
-    const rippleRate = app.latest.state === 'MOTION' ? 0.85 : app.latest.state === 'PRESENCE' ? 0.48 : 0.25;
-    if (Math.random() < dt * (app.latest.state === 'MOTION' ? 3.2 : app.latest.state === 'PRESENCE' ? 1.4 : 0.4)) {
-      spawnRipple(Math.max(0.35, app.latest.confidence));
+    // Clean calibration ring pulse during CALIBRATING
+    if (state === 'CALIBRATING') {
+      app.calPulse = (app.calPulse + dt * 0.65) % 1;
+      const cr = app.calPulse * maxR;
+      ctx.save();
+      ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.globalAlpha = (1 - app.calPulse) * 0.7;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Subtle background center ripples (toned down so person blip is hero)
+    const rippleRate = state === 'MOTION' ? 0.62 : state === 'PRESENCE' ? 0.42 : 0.26;
+    if (Math.random() < dt * (state === 'MOTION' ? 1.4 : state === 'PRESENCE' ? 0.75 : 0.28)) {
+      spawnRipple(Math.max(0.25, app.latest.confidence * 0.65));
     }
 
     for (let i = app.ripples.length - 1; i >= 0; i--) {
       const rp = app.ripples[i];
       rp.r += dt * rippleRate;
-      rp.alpha -= dt * 0.55;
-      if (rp.alpha <= 0 || rp.r > 1.05) {
+      rp.alpha -= dt * 0.42;
+      if (rp.alpha <= 0 || rp.r > 1.02) {
         app.ripples.splice(i, 1);
         continue;
       }
       ctx.strokeStyle = color;
-      ctx.globalAlpha = Math.max(0, rp.alpha);
-      ctx.lineWidth = 2;
+      ctx.globalAlpha = Math.max(0, rp.alpha * 0.42);
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.arc(cx, cy, rp.r * maxR, 0, Math.PI * 2);
       ctx.stroke();
       ctx.globalAlpha = 1;
     }
 
-    // Center core
-    const pulseR = 7 + Math.min(14, app.latest.energy * 3.2);
-    ctx.fillStyle = color + '33';
+    // Update target blip physics & phosphor persistence
+    const tgt = app.target;
+    if (tgt.active) {
+      tgt.alpha = Math.min(1, tgt.alpha + dt * 3.8);
+    } else {
+      // Smooth ~2.2s phosphor afterglow decay
+      tgt.alpha = Math.max(0, tgt.alpha - dt * 0.46);
+    }
+
+    const rLerp = 1 - Math.exp(-dt * 4.5);
+    const aLerp = 1 - Math.exp(-dt * (state === 'MOTION' ? 4.2 : 2.8));
+    tgt.r += (tgt.targetR - tgt.r) * rLerp;
+    tgt.angle += shortestAngleDelta(tgt.angle, tgt.targetAngle) * aLerp;
+    tgt.distM = rNormToMeters(tgt.r);
+    tgt.pingIntensity = Math.max(0, tgt.pingIntensity - dt * 1.45);
+    tgt.lockAngle = (tgt.lockAngle + dt * (tgt.lastState === 'MOTION' ? 1.55 : 0.35)) % (Math.PI * 2);
+
+    // Subtle breathing micro-sway for active stationary target
+    const swayAmt = tgt.active && tgt.lastState === 'PRESENCE' ? 0.008 : 0;
+    const swayR = swayAmt * Math.sin(performance.now() * 0.0022);
+    const drawR = clamp(tgt.r + swayR, 0.20, 0.90);
+    const bx = cx + Math.cos(tgt.angle) * (drawR * maxR);
+    const by = cy + Math.sin(tgt.angle) * (drawR * maxR);
+
+    // Sample breadcrumb trail when target is visible and moving
+    if (tgt.active && tgt.alpha > 0.2) {
+      tgt.trailTimer += dt;
+      if (tgt.trailTimer >= 0.075) {
+        tgt.trailTimer = 0;
+        const last = tgt.trail[tgt.trail.length - 1];
+        const moved = !last || Math.hypot(
+          Math.cos(tgt.angle) * drawR - Math.cos(last.angle) * last.r,
+          Math.sin(tgt.angle) * drawR - Math.sin(last.angle) * last.r
+        ) > 0.012;
+        if (moved) {
+          tgt.trail.push({ r: drawR, angle: tgt.angle });
+          if (tgt.trail.length > 24) tgt.trail.shift();
+        }
+      }
+    } else if (tgt.alpha <= 0.02) {
+      tgt.trail.length = 0;
+    }
+
+    // Sweep-beam crossing triggers ping flash + localized ring on the person blip
+    const blipColor = STATE_COLORS[tgt.lastState === 'MOTION' ? 'MOTION' : 'PRESENCE'] || '#f59e0b';
+    if (tgt.alpha > 0.14 && angleCrossed(prevSweep, nextSweep, tgt.angle)) {
+      tgt.pingIntensity = 1.0;
+      spawnTargetPing(drawR, tgt.angle, blipColor);
+    }
+
+    // Localized ping ripples centered on target blip
+    for (let i = app.targetPings.length - 1; i >= 0; i--) {
+      const tp = app.targetPings[i];
+      tp.r += dt * 0.24;
+      tp.alpha -= dt * 0.95;
+      if (tp.alpha <= 0 || tp.r > 0.28) {
+        app.targetPings.splice(i, 1);
+        continue;
+      }
+      const px = cx + Math.cos(tp.nAngle) * (tp.nr * maxR);
+      const py = cy + Math.sin(tp.nAngle) * (tp.nr * maxR);
+      ctx.save();
+      ctx.strokeStyle = tp.color;
+      ctx.globalAlpha = Math.max(0, tp.alpha * Math.max(0.25, tgt.alpha));
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(px, py, tp.r * maxR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw target blip, breadcrumb trail, lock reticle, and floating callout
+    if (tgt.alpha > 0.02 && tgt.hasPosition) {
+      // Breadcrumb trail
+      if (tgt.trail.length > 1) {
+        for (let i = 1; i < tgt.trail.length; i++) {
+          const p0 = tgt.trail[i - 1];
+          const p1 = tgt.trail[i];
+          const tFrac = i / tgt.trail.length;
+          const x0 = cx + Math.cos(p0.angle) * (p0.r * maxR);
+          const y0 = cy + Math.sin(p0.angle) * (p0.r * maxR);
+          const x1 = cx + Math.cos(p1.angle) * (p1.r * maxR);
+          const y1 = cy + Math.sin(p1.angle) * (p1.r * maxR);
+
+          ctx.save();
+          ctx.strokeStyle = blipColor;
+          ctx.globalAlpha = tFrac * 0.48 * tgt.alpha;
+          ctx.lineWidth = 1 + tFrac * 1.4;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+
+          ctx.fillStyle = blipColor;
+          ctx.globalAlpha = tFrac * 0.6 * tgt.alpha;
+          ctx.beginPath();
+          ctx.arc(x1, y1, 1.2 + tFrac * 1.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // Soft radial glow halo boosted by sweep ping
+      const haloR = 16 + tgt.pingIntensity * 14 + (tgt.lastState === 'MOTION' ? 4 : 0);
+      const haloGrad = ctx.createRadialGradient(bx, by, 2, bx, by, haloR);
+      haloGrad.addColorStop(0, blipColor + (tgt.pingIntensity > 0.25 ? 'cc' : '88'));
+      haloGrad.addColorStop(0.45, blipColor + '38');
+      haloGrad.addColorStop(1, blipColor + '00');
+      ctx.save();
+      ctx.globalAlpha = tgt.alpha;
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      ctx.arc(bx, by, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Lock reticle
+      ctx.save();
+      ctx.translate(bx, by);
+      if (tgt.lastState === 'MOTION') {
+        // Rotating tactical 4-corner lock brackets
+        const br = 12 + Math.sin(performance.now() * 0.008) * 1.8;
+        const arm = 5;
+        ctx.rotate(tgt.lockAngle);
+        ctx.strokeStyle = blipColor;
+        ctx.globalAlpha = tgt.alpha * (0.78 + tgt.pingIntensity * 0.22);
+        ctx.lineWidth = 1.6;
+        for (let k = 0; k < 4; k++) {
+          ctx.rotate(Math.PI / 2);
+          ctx.beginPath();
+          ctx.moveTo(br - arm, -br);
+          ctx.lineTo(br, -br);
+          ctx.lineTo(br, -br + arm);
+          ctx.stroke();
+        }
+      } else {
+        // Subtle pulsing outer ring + soft 4 ticks for PRESENCE
+        const pr = 11 + Math.sin(performance.now() * 0.004) * 1.5;
+        ctx.strokeStyle = blipColor;
+        ctx.globalAlpha = tgt.alpha * (0.55 + tgt.pingIntensity * 0.35);
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(0, 0, pr, 0, Math.PI * 2);
+        ctx.stroke();
+        for (let k = 0; k < 4; k++) {
+          const ta = (k * Math.PI) / 2;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ta) * (pr - 2), Math.sin(ta) * (pr - 2));
+          ctx.lineTo(Math.cos(ta) * (pr + 3), Math.sin(ta) * (pr + 3));
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+
+      // Solid person dot ("pontinho") + crisp white highlight
+      const coreR = 5.2 + tgt.pingIntensity * 1.6;
+      ctx.fillStyle = blipColor;
+      ctx.beginPath();
+      ctx.arc(bx, by, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = tgt.alpha * (0.85 + tgt.pingIntensity * 0.15);
+      ctx.beginPath();
+      ctx.arc(bx - 1.1, by - 1.1, coreR * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Floating target callout (auto-flipped to stay inside canvas)
+      if (tgt.alpha > 0.25) {
+        const label = tgt.lastState === 'MOTION' ? 'MOTION' : 'PRESENCE';
+        const line1 = `${label} · ~${tgt.distM.toFixed(1)}m`;
+        const line2 = `CONF ${Math.round(tgt.conf * 100)}%`;
+        ctx.save();
+        ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+        const tw = Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width);
+        const boxW = tw + 14;
+        const boxH = 30;
+
+        let dirX = bx >= cx ? -1 : 1;
+        let dirY = by >= cy ? -1 : 1;
+        let boxX = bx + dirX * 18 + (dirX < 0 ? -boxW : 0);
+        let boxY = by + dirY * 14 + (dirY < 0 ? -boxH : 0);
+
+        if (boxX < 6) boxX = bx + 18;
+        if (boxX + boxW > w - 6) boxX = bx - 18 - boxW;
+        if (boxY < 6) boxY = by + 14;
+        if (boxY + boxH > h - 36) boxY = by - 14 - boxH;
+        boxX = clamp(boxX, 6, w - boxW - 6);
+        boxY = clamp(boxY, 6, h - boxH - 36);
+
+        const anchorX = bx < boxX ? boxX : bx > boxX + boxW ? boxX + boxW : boxX + boxW / 2;
+        const anchorY = boxY + boxH / 2;
+
+        ctx.globalAlpha = tgt.alpha * 0.92;
+        ctx.strokeStyle = blipColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(anchorX, anchorY);
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(7, 11, 18, 0.88)';
+        ctx.strokeStyle = blipColor + 'aa';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(boxX, boxY, boxW, boxH, 5) : ctx.rect(boxX, boxY, boxW, boxH);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = blipColor;
+        ctx.fillText(line1, boxX + 7, boxY + 5);
+        ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillStyle = '#c8d6e8';
+        ctx.fillText(line2, boxX + 7, boxY + 17);
+        ctx.restore();
+      }
+    }
+
+    // Center ESP32-S3 sensor node
+    const sensorGlow = 8 + Math.min(8, app.latest.energy * 1.8);
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.22)';
     ctx.beginPath();
-    ctx.arc(cx, cy, pulseR, 0, Math.PI * 2);
+    ctx.arc(cx, cy, sensorGlow, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = color;
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e6eef8';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
     ctx.fill();
+
+    ctx.font = 'bold 9px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.85)';
+    ctx.fillText('ESP32', cx, cy + 9);
+
+    // Subtle scientific honesty note in bottom-right corner
+    ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = 'rgba(88, 109, 138, 0.72)';
+    ctx.fillText('CSI est. range', w - 10, h - 8);
   }
 
   function drawTimeline() {
