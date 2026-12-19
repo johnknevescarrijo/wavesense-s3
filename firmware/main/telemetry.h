@@ -25,6 +25,8 @@ void  telemetry_update(const telemetry_snapshot_t *in);
 void  telemetry_get_snapshot(telemetry_snapshot_t *out);
 void  telemetry_set_threshold(float threshold);
 float telemetry_get_threshold(void);
+void  telemetry_request_recalibrate(void);
+bool  telemetry_consume_recalibrate(void);
 int   telemetry_to_json(const telemetry_snapshot_t *snap, char *buf, size_t buf_len);
 
 #endif /* TELEMETRY_H */

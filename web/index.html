@@ -514,7 +514,7 @@
     <div class="metric-card">
       <div class="metric-label">Motion Energy</div>
       <div class="metric-value" id="valEnergy">0.00</div>
-      <div class="metric-sub" id="valBaseline">base 0.00 · thr 1.80</div>
+      <div class="metric-sub" id="valBaseline">base 0.00 · trig 0.80</div>
     </div>
     <div class="metric-card">
       <div class="metric-label">Confidence</div>
@@ -551,7 +551,7 @@
         <div class="legend">
           <span class="legend-item"><span class="legend-swatch" style="background:#22d3ee"></span>Energy</span>
           <span class="legend-item"><span class="legend-swatch" style="background:#64748b"></span>Baseline</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b"></span>Threshold</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b"></span>Trigger (B+M)</span>
         </div>
       </div>
       <div class="canvas-wrap timeline-wrap">
@@ -574,19 +574,22 @@
     <div class="panel">
       <div class="panel-head">
         <span class="panel-title">Sensitivity &amp; Event Log</span>
-        <button id="clearLogBtn" style="padding:4px 9px;font-size:0.72rem;">Clear Log</button>
+        <div style="display:flex;gap:6px;">
+          <button id="recalBtn" class="primary" style="padding:4px 9px;font-size:0.72rem;">Recalibrate</button>
+          <button id="clearLogBtn" style="padding:4px 9px;font-size:0.72rem;">Clear Log</button>
+        </div>
       </div>
 
       <div class="threshold-box">
         <div class="threshold-row">
-          <label for="thrSlider">Detection Threshold</label>
-          <span class="threshold-val" id="thrDisplay">1.80</span>
+          <label for="thrSlider">Motion Margin (+Base)</label>
+          <span class="threshold-val" id="thrDisplay">+0.80</span>
         </div>
-        <input id="thrSlider" type="range" min="0.20" max="5.00" step="0.05" value="1.80">
+        <input id="thrSlider" type="range" min="0.15" max="4.00" step="0.05" value="0.80">
         <div class="threshold-hint">
-          <span>0.20 (High Sensitivity)</span>
+          <span>0.15 (Sensitive)</span>
           <span id="cfgAck">Ready</span>
-          <span>5.00 (Low)</span>
+          <span>4.00 (Strict)</span>
         </div>
       </div>
 
@@ -633,6 +636,7 @@
     thrDisplay: document.getElementById('thrDisplay'),
     cfgAck: document.getElementById('cfgAck'),
     eventLog: document.getElementById('eventLog'),
+    recalBtn: document.getElementById('recalBtn'),
     clearLogBtn: document.getElementById('clearLogBtn'),
     radarCanvas: document.getElementById('radarCanvas'),
     timelineCanvas: document.getElementById('timelineCanvas'),
@@ -646,10 +650,11 @@
     simProfile: 'IDLE',
     simTick: 0,
     simTimer: null,
+    recalTimer: null,
     ws: null,
     wsConnected: false,
     userDisconnected: false,
-    threshold: 1.80,
+    threshold: 0.80,
     thresholdInFlight: false,
     thresholdSyncPausedUntil: 0,
     lastState: null,
@@ -657,12 +662,12 @@
       ts: 0,
       motion: false,
       state: 'IDLE',
-      energy: 0.45,
-      baseline: 0.42,
-      threshold: 1.80,
+      energy: 0.34,
+      baseline: 0.30,
+      threshold: 0.80,
       rssi: -52,
       csi_rate: 40,
-      confidence: 0.15,
+      confidence: 0.05,
       subcarriers: new Array(SUBCARRIER_COUNT).fill(10)
     },
     smoothSubcarriers: new Array(SUBCARRIER_COUNT).fill(10),
@@ -722,6 +727,12 @@
     return clamp(rNorm, 0, 1) * 4.0;
   }
 
+  function zoneFromMeters(distM) {
+    if (distM < 1.4) return 'NEAR';
+    if (distM <= 2.6) return 'MID';
+    return 'FAR';
+  }
+
   function updateTargetFromTelemetry(pkt) {
     const sc = pkt.subcarriers;
     const state = pkt.state;
@@ -756,10 +767,12 @@
     tgt.active = active;
 
     if (active) {
-      const excessDenom = Math.max(0.25, pkt.threshold - pkt.baseline);
-      const excess = Math.max(0, pkt.energy - pkt.baseline) / excessDenom;
-      const closeness = clamp(excess * 0.55 + pkt.confidence * 0.45, 0, 1.35) / 1.35;
-      const estR = clamp(0.88 - closeness * 0.68, 0.20, 0.90);
+      const margin = Math.max(0.15, pkt.threshold);
+      const excess = Math.max(0, pkt.energy - pkt.baseline);
+      const ratio = excess / margin;
+      const logNorm = Math.log1p(ratio * 1.35) / Math.log1p(4.5 * 1.35);
+      const intensity = clamp(logNorm * 0.78 + pkt.confidence * 0.22, 0, 1);
+      const estR = clamp(0.88 - intensity * 0.66, 0.22, 0.88);
 
       tgt.targetR = estR;
       if (diffSum > 0.4) {
@@ -869,7 +882,7 @@
     if (!app.demoMode && !thresholdLocked && Math.abs(app.latest.threshold - app.threshold) > 0.01) {
       app.threshold = app.latest.threshold;
       dom.thrSlider.value = app.threshold.toFixed(2);
-      dom.thrDisplay.textContent = app.threshold.toFixed(2);
+      dom.thrDisplay.textContent = `+${app.threshold.toFixed(2)}`;
     }
 
     app.history.push({
@@ -882,7 +895,7 @@
     if (app.lastState !== state) {
       appendLog(
         state,
-        `energy=${app.latest.energy.toFixed(2)} thr=${app.latest.threshold.toFixed(2)} conf=${Math.round(app.latest.confidence * 100)}%`
+        `energy=${app.latest.energy.toFixed(2)} trig=${(app.latest.baseline + app.latest.threshold).toFixed(2)} conf=${Math.round(app.latest.confidence * 100)}%`
       );
       if (state === 'MOTION' || state === 'PRESENCE') {
         spawnRipple(state === 'MOTION' ? 1.0 : 0.65);
@@ -893,7 +906,7 @@
     dom.valState.textContent = state;
     dom.valMotionFlag.textContent = `motion: ${app.latest.motion}`;
     dom.valEnergy.textContent = app.latest.energy.toFixed(2);
-    dom.valBaseline.textContent = `base ${app.latest.baseline.toFixed(2)} · thr ${app.latest.threshold.toFixed(2)}`;
+    dom.valBaseline.textContent = `base ${app.latest.baseline.toFixed(2)} · trig ${(app.latest.baseline + app.latest.threshold).toFixed(2)}`;
 
     const confPct = Math.round(app.latest.confidence * 100);
     dom.valConf.textContent = `${confPct}%`;
@@ -913,7 +926,8 @@
     } else if (state === 'IDLE') {
       dom.radarOverlay.textContent = 'SCANNING · NO TARGET';
     } else {
-      dom.radarOverlay.textContent = `TARGET: LOCKED · ~${app.target.distM.toFixed(1)}m · CONF: ${confPct}%`;
+      const zone = zoneFromMeters(app.target.distM);
+      dom.radarOverlay.textContent = `TARGET: ${zone} · ~${app.target.distM.toFixed(1)}m · CONF: ${confPct}%`;
     }
   }
 
@@ -931,38 +945,36 @@
   function stepDemo() {
     app.simTick += 1;
     const t = app.simTick * 0.1;
-    const baseline = 0.52 + 0.06 * Math.sin(t * 0.4);
-    let targetEnergy = baseline + 0.05;
+    const baseline = 0.30 + 0.03 * Math.sin(t * 0.4);
+    let targetEnergy = baseline + 0.04;
     let rssi = -49 + Math.round(Math.sin(t * 0.7) * 2);
     let rate = 42 + Math.round(Math.cos(t * 0.5) * 3);
 
     if (app.simProfile === 'CALIBRATING') {
-      targetEnergy = 0.35 + Math.abs(Math.sin(t * 2.1)) * 0.22;
+      targetEnergy = 0.28 + Math.abs(Math.sin(t * 2.1)) * 0.08;
     } else if (app.simProfile === 'IDLE') {
-      targetEnergy = baseline + 0.04 + Math.random() * 0.12;
+      targetEnergy = baseline + 0.02 + Math.random() * 0.08;
     } else if (app.simProfile === 'PRESENCE') {
-      const wave = 0.45 + 0.35 * Math.sin(t * 1.9) + Math.random() * 0.25;
-      targetEnergy = Math.min(app.threshold * 0.92, baseline + wave);
+      targetEnergy = baseline + app.threshold * (0.50 + Math.random() * 0.25);
       rssi = -52 + Math.round(Math.sin(t * 1.4) * 3);
     } else if (app.simProfile === 'MOTION') {
-      const burst = 1.4 + Math.abs(Math.sin(t * 3.1)) * 1.8 + Math.random() * 0.5;
-      targetEnergy = Math.max(app.threshold + 0.45, baseline + burst);
+      targetEnergy = baseline + app.threshold * (1.15 + Math.abs(Math.sin(t * 1.4)) * 1.85 + Math.random() * 0.35);
       rssi = -46 + Math.round(Math.sin(t * 3.5) * 5);
       rate = 46 + Math.round(Math.random() * 6);
     }
 
+    const excess = Math.max(0, targetEnergy - baseline);
     let state = app.simProfile;
     if (app.simProfile !== 'CALIBRATING') {
-      if (targetEnergy >= app.threshold) state = 'MOTION';
-      else if (targetEnergy >= baseline + 0.35) state = 'PRESENCE';
+      if (excess >= app.threshold) state = 'MOTION';
+      else if (excess >= app.threshold * 0.42) state = 'PRESENCE';
       else state = 'IDLE';
     }
 
     const motion = state === 'MOTION';
-    const ratio = app.threshold > 0 ? targetEnergy / app.threshold : 0;
     const confidence = state === 'CALIBRATING'
       ? 0.25
-      : Math.max(0.08, Math.min(0.99, ratio * 0.72));
+      : clamp(excess / Math.max(app.threshold * 1.60, 0.25), 0, 1);
 
     const subcarriers = [];
     if (app.simProfile === 'CALIBRATING') {
@@ -1030,7 +1042,9 @@
     if (!app.demoMode) return;
     app.demoMode = false;
     clearInterval(app.simTimer);
+    clearTimeout(app.recalTimer);
     app.simTimer = null;
+    app.recalTimer = null;
     dom.demoBanner.classList.remove('visible');
     dom.demoBtn.classList.remove('active-demo');
     dom.demoBtn.textContent = 'Demo Mode';
@@ -1119,9 +1133,9 @@
   let cfgTimer = null;
   function pushThreshold(val) {
     app.threshold = val;
-    dom.thrDisplay.textContent = val.toFixed(2);
+    dom.thrDisplay.textContent = `+${val.toFixed(2)}`;
     if (app.demoMode) {
-      dom.cfgAck.textContent = `Demo thr ${val.toFixed(2)}`;
+      dom.cfgAck.textContent = `Demo +${val.toFixed(2)}`;
       return;
     }
     clearTimeout(cfgTimer);
@@ -1135,7 +1149,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ threshold: Number(val.toFixed(2)) })
         });
-        dom.cfgAck.textContent = res.ok ? `Saved ${val.toFixed(2)}` : `HTTP ${res.status}`;
+        dom.cfgAck.textContent = res.ok ? `Saved +${val.toFixed(2)}` : `HTTP ${res.status}`;
       } catch (_) {
         dom.cfgAck.textContent = 'Send failed';
       } finally {
@@ -1143,6 +1157,39 @@
         app.thresholdSyncPausedUntil = performance.now() + 350;
       }
     }, 120);
+  }
+
+  async function recalibrateRoom() {
+    app.baselineReady = false;
+    app.target.trail.length = 0;
+    app.target.alpha = 0;
+    app.target.pingIntensity = 0;
+    app.target.hasPosition = false;
+    app.targetPings.length = 0;
+    clearTimeout(app.recalTimer);
+
+    if (app.demoMode) {
+      setSimProfile('CALIBRATING');
+      dom.cfgAck.textContent = 'Calibrating...';
+      appendLog('CALIBRATING', 'Demo baseline reset');
+      app.recalTimer = setTimeout(() => {
+        app.recalTimer = null;
+        if (app.demoMode && app.simProfile === 'CALIBRATING') {
+          setSimProfile('IDLE');
+          dom.cfgAck.textContent = 'Recalibrated';
+        }
+      }, 2500);
+      return;
+    }
+
+    dom.cfgAck.textContent = 'Calibrating...';
+    appendLog('CALIBRATING', 'Recalibration requested');
+    try {
+      const res = await fetch(getApiBase() + '/api/recalibrate', { method: 'POST' });
+      dom.cfgAck.textContent = res.ok ? 'Recalibrated' : `HTTP ${res.status}`;
+    } catch (_) {
+      dom.cfgAck.textContent = 'Recal failed';
+    }
   }
 
   // Canvas helpers
@@ -1487,7 +1534,8 @@
       // Floating target callout (auto-flipped to stay inside canvas)
       if (tgt.alpha > 0.25) {
         const label = tgt.lastState === 'MOTION' ? 'MOTION' : 'PRESENCE';
-        const line1 = `${label} · ~${tgt.distM.toFixed(1)}m`;
+        const zone = zoneFromMeters(tgt.distM);
+        const line1 = `${label} · ${zone} (~${tgt.distM.toFixed(1)}m)`;
         const line2 = `CONF ${Math.round(tgt.conf * 100)}%`;
         ctx.save();
         ctx.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
@@ -1578,9 +1626,11 @@
     const ph = h - padT - padB;
     if (pw <= 10 || ph <= 10) return;
 
-    let maxVal = Math.max(2.5, app.latest.threshold * 1.35);
+    let maxVal = Math.max(1.8, (app.latest.baseline + app.latest.threshold) * 1.35);
     for (const pt of app.history) {
+      const trig = pt.baseline + pt.threshold;
       if (pt.energy > maxVal) maxVal = pt.energy * 1.15;
+      if (trig * 1.2 > maxVal) maxVal = trig * 1.2;
     }
 
     // Y grid
@@ -1617,12 +1667,15 @@
     });
     ctx.stroke();
 
-    // Threshold dashed
+    // Threshold trigger dashed (baseline + margin)
     ctx.strokeStyle = '#f59e0b';
     ctx.beginPath();
-    const thrY = yFor(app.latest.threshold);
-    ctx.moveTo(padL, thrY);
-    ctx.lineTo(padL + pw, thrY);
+    pts.forEach((p, idx) => {
+      const x = xFor(idx + (MAX_HISTORY - pts.length));
+      const y = yFor(p.baseline + p.threshold);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
     ctx.stroke();
     ctx.restore();
 
@@ -1732,6 +1785,8 @@
 
   simButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
+      clearTimeout(app.recalTimer);
+      app.recalTimer = null;
       if (!app.demoMode) startDemo(btn.dataset.sim);
       else setSimProfile(btn.dataset.sim);
     });
@@ -1740,6 +1795,8 @@
   dom.thrSlider.addEventListener('input', (e) => {
     pushThreshold(parseFloat(e.target.value));
   });
+
+  dom.recalBtn.addEventListener('click', recalibrateRoom);
 
   dom.clearLogBtn.addEventListener('click', () => {
     dom.eventLog.innerHTML = '';

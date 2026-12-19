@@ -2,11 +2,13 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 static SemaphoreHandle_t s_mutex = NULL;
 static telemetry_snapshot_t s_snapshot;
+static atomic_bool s_recalibrate_requested = false;
 
 static float clamp_threshold(float val) {
     if (val < MOTION_THRESHOLD_MIN) return MOTION_THRESHOLD_MIN;
@@ -22,6 +24,7 @@ void telemetry_init(float initial_threshold) {
     s_snapshot.ts        = (uint32_t)(esp_timer_get_time() / 1000ULL);
     s_snapshot.state     = MOTION_STATE_CALIBRATING;
     s_snapshot.threshold = clamp_threshold(initial_threshold);
+    atomic_store(&s_recalibrate_requested, false);
 }
 
 void telemetry_update(const telemetry_snapshot_t *in) {
@@ -66,6 +69,14 @@ float telemetry_get_threshold(void) {
         xSemaphoreGive(s_mutex);
     }
     return val;
+}
+
+void telemetry_request_recalibrate(void) {
+    atomic_store(&s_recalibrate_requested, true);
+}
+
+bool telemetry_consume_recalibrate(void) {
+    return atomic_exchange(&s_recalibrate_requested, false);
 }
 
 int telemetry_to_json(const telemetry_snapshot_t *snap, char *buf, size_t buf_len) {

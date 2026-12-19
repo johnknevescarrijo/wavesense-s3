@@ -147,6 +147,14 @@ static esp_err_t api_config_post_handler(httpd_req_t *req) {
     return httpd_resp_send(req, resp, resp_len);
 }
 
+static esp_err_t api_recalibrate_post_handler(httpd_req_t *req) {
+    set_cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    telemetry_request_recalibrate();
+    ESP_LOGI(TAG, "Recalibration requested via API");
+    return httpd_resp_sendstr(req, "{\"ok\":true,\"state\":\"CALIBRATING\"}");
+}
+
 static esp_err_t ws_handler(httpd_req_t *req) {
     if (req->method == HTTP_GET) {
         ESP_LOGI(TAG, "WebSocket client connected (fd=%d)", httpd_req_to_sockfd(req));
@@ -201,7 +209,7 @@ esp_err_t web_server_start(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 12;
     config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&s_server, &config);
@@ -240,6 +248,16 @@ esp_err_t web_server_start(void) {
         .method  = HTTP_OPTIONS,
         .handler = api_options_handler,
     };
+    const httpd_uri_t uri_recalibrate = {
+        .uri     = "/api/recalibrate",
+        .method  = HTTP_POST,
+        .handler = api_recalibrate_post_handler,
+    };
+    const httpd_uri_t uri_recalibrate_opt = {
+        .uri     = "/api/recalibrate",
+        .method  = HTTP_OPTIONS,
+        .handler = api_options_handler,
+    };
     const httpd_uri_t uri_ws = {
         .uri          = "/ws",
         .method       = HTTP_GET,
@@ -253,6 +271,8 @@ esp_err_t web_server_start(void) {
     httpd_register_uri_handler(s_server, &uri_status_opt);
     httpd_register_uri_handler(s_server, &uri_config);
     httpd_register_uri_handler(s_server, &uri_config_opt);
+    httpd_register_uri_handler(s_server, &uri_recalibrate);
+    httpd_register_uri_handler(s_server, &uri_recalibrate_opt);
     httpd_register_uri_handler(s_server, &uri_ws);
 
     ESP_LOGI(TAG, "HTTP & WebSocket server started on port %d", config.server_port);

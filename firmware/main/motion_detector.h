@@ -31,6 +31,8 @@ typedef struct {
     float          threshold;
     float          confidence;
     float          subcarriers[TELEMETRY_SUBCARRIERS];
+    float          ref_norm[CSI_SUBCARRIER_MAX / 2];
+    bool           ref_initialized;
     size_t         window;
     size_t         motion_events;
     size_t         min_events;
@@ -40,6 +42,7 @@ typedef struct {
 } motion_detector_t;
 
 void           motion_detector_init(motion_detector_t *m, size_t window, float threshold, size_t min_events);
+void           motion_detector_recalibrate(motion_detector_t *m);
 void           motion_detector_set_threshold(motion_detector_t *m, float threshold);
 void           motion_detector_set_csi(motion_detector_t *m, const int8_t *csi, size_t length, int8_t rssi);
 float          motion_detector_compute_energy(motion_detector_t *m);

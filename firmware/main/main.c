@@ -38,6 +38,11 @@ static void csi_processing_task(void *arg) {
                 rate_window_start_ms = now_ms;
             }
 
+            if (telemetry_consume_recalibrate()) {
+                ESP_LOGI(TAG, "Starting CSI recalibration");
+                motion_detector_recalibrate(&detector);
+            }
+
             motion_detector_set_threshold(&detector, telemetry_get_threshold());
             motion_detector_set_csi(&detector, pkt.csi, pkt.length, pkt.rssi);
             motion_detector_update(&detector);
@@ -62,16 +67,35 @@ static void csi_processing_task(void *arg) {
             }
         } else {
             uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
-            if (now_ms - rate_window_start_ms >= 1000U) {
-                current_csi_rate = pkt_count_sec;
-                pkt_count_sec = 0;
-                rate_window_start_ms = now_ms;
+            bool recalib = false;
+            if (telemetry_consume_recalibrate()) {
+                ESP_LOGI(TAG, "Starting CSI recalibration");
+                motion_detector_recalibrate(&detector);
+                prev_state = detector.state;
+                recalib = true;
+            }
+            if (recalib || (now_ms - rate_window_start_ms >= 1000U)) {
+                if (now_ms - rate_window_start_ms >= 1000U) {
+                    current_csi_rate = pkt_count_sec;
+                    pkt_count_sec = 0;
+                    rate_window_start_ms = now_ms;
+                }
 
                 telemetry_snapshot_t snap;
                 telemetry_get_snapshot(&snap);
                 snap.ts       = now_ms;
                 snap.csi_rate = current_csi_rate;
+                if (recalib) {
+                    snap.motion     = false;
+                    snap.state      = detector.state;
+                    snap.energy     = 0.0f;
+                    snap.baseline   = 0.0f;
+                    snap.confidence = 0.0f;
+                }
                 telemetry_update(&snap);
+                if (recalib) {
+                    web_server_broadcast_telemetry(&snap);
+                }
             }
         }
     }
